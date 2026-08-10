@@ -7,7 +7,7 @@
 
 #define PWM_MAX_VALUE 1000
 
-#define MAX_FREQUENCY 100
+#define MAX_FREQUENCY 40	//above ~27Hz this drive is already field weakening on a 170V bus
 #define MIN_FREQUENCY 5
 
 typedef struct {
@@ -24,7 +24,7 @@ typedef struct {
 	uint32_t FrequencyC;
 }ST_SineWave;
 
-void GenerateSine(ST_SineWave* SineWave, int* HundredMicroSecond);
+void GenerateSine(ST_SineWave* SineWave, volatile int* MicroSecond50);
 
 
 

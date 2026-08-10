@@ -5,7 +5,7 @@
 #define PHASE_240 (2.0f * TWO_PI / 3.0f)
 #define ANGLE_THRESHOLD 0.05f  // ~3 degrees
 
-void GenerateSine(ST_SineWave* SineWave, int* MicroSecond50) {
+void GenerateSine(ST_SineWave* SineWave, volatile int* MicroSecond50) {
     if (!*MicroSecond50)
         return;
 

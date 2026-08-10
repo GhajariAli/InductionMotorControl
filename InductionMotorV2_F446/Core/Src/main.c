@@ -41,6 +41,12 @@ typedef enum{
 	Forward=1,
 	Reverse=2
 }StateMachine;
+//Output stage sequencing, separate from the operator-facing StateMachine above.
+typedef enum{
+	DRV_OFF=0,		//MOE clear, all six gates low, ShutDown asserted
+	DRV_PRECHARGE,	//low sides on, charging the bootstrap caps
+	DRV_RUN			//modulating
+}DriveOutState;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -53,13 +59,37 @@ typedef enum{
 //Bench: force Forward and skip the pot-zero interlock, so the pot ALONE gates the drive.
 //Button is ignored while this is set. Set to 0 for normal operation.
 #define BENCH_SKIP_INTERLOCK	1
-#define BENCH_SKIP_RAMP			1	//bench: jump straight to the requested frequency, no ramp
-#define FREQ_RAMP_MS			50	//ms per 1Hz step when ramping; 50 = 20Hz/s
+#define BENCH_SKIP_RAMP			0	//bench: jump straight to the requested frequency, no ramp
+#define FREQ_RAMP_MS			200	//ms per 1Hz step when ramping; 200 = 5Hz/s, gentle on rotor inertia
 
 #define CLOSED_LOOP_SPEED	0		//1 = PID on encoder feedback, 0 = open-loop V/F from pot
 #define POT_DEADBAND		10.0f	//% of travel below which the drive stays off
 #define POT_FILTER_ALPHA	0.2f	//one pole IIR at the 10ms tick, ~50ms time constant
 #define BUTTON_DEBOUNCE_TICKS	3	//consecutive 10ms samples needed to accept a level
+
+//0 = ignore the VFO fault line entirely (both EXTI and poll). An unpowered IPM can hold
+//VFO low or glitch it at boot, which would latch a fault the moment you flash.
+//Set to 1 only once the 15V rail is up - test T3 onward.
+#define FAULT_MONITOR			1
+//Diagnostic LED mode, overrides the normal Forward/Reverse indication:
+//  LD1 = 2Hz heartbeat  -> main loop is alive
+//  LD2 = TIM1 MOE bit   -> the timer is actually driving the gate pins
+//  LD3 = DrvState==RUN  -> output stage reached the modulating state
+#define DIAG_LEDS				0
+#define BOOTSTRAP_PRECHARGE_MS	100	//low sides held on to charge the VB caps before the first high-side pulse
+//V/F calibrated for the real hardware, not the nameplate. A 170V bus gives at most
+//0.612*170 = 104V line-line, so correct 3.47V/Hz flux only holds to ~27Hz; above that
+//the amplitude clamps and the motor is field weakened.
+#define VF_MIN_AMPLITUDE		200	//low-frequency boost floor, covers stator IR drop below ~6Hz
+#define VF_SLOPE				9.6f//amplitude per Hz, scaled by the 208V/60Hz nameplate ratio
+//1 = the 2x1k resistor star is fitted. Caps amplitude so no body exceeds ~0.11W.
+//MUST be 0 before a motor is connected, or the drive is stuck at a third of its voltage.
+#define RESISTOR_LOAD_TEST		0
+#if RESISTOR_LOAD_TEST
+#define VF_MAX_AMPLITUDE		350
+#else
+#define VF_MAX_AMPLITUDE		900	//capped below full scale so every leg keeps a min pulse and the VB caps refresh
+#endif
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -106,6 +136,9 @@ float DriveTemp =0,Current_U =0,Current_V =0,Current_W =0,Current_N =0;
 uint8_t PotZeroed =0;
 volatile int Test=0;				//EXTI0
 volatile uint32_t TestTime=0;		//EXTI0
+volatile uint8_t FaultLatched=0;	//EXTI2 / VFO poll. Cleared only by a reset.
+DriveOutState DrvState=DRV_OFF;
+uint32_t DrvStateTime=0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -119,11 +152,6 @@ static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM10_Init(void);
 /* USER CODE BEGIN PFP */
-void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim){
-	if (htim->Instance == TIM3){
-		Encoder.EncoderValue = __HAL_TIM_GET_COUNTER(htim);
-	}
-}
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
 	if (htim->Instance == TIM10){
 		FiftyMicroSecond=1;
@@ -137,12 +165,37 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc){
 	ADCReady=1;
 }
+//Normal idle: the timer stops driving the gates. With OSSI enabled all six gate lines go
+//to their idle level (low), so both devices in every leg are off.
+void DriveOff(void){
+	TIM1->CCR1 = TIM1->CCR2 = TIM1->CCR3 = PWM_MAX_VALUE/2;
+	TIM1->BDTR &= ~TIM_BDTR_MOE;
+}
+//Emergency: as above, plus command the IPM itself off through ITRIP so the bridge stays
+//down even with the CPU dead. Only register writes, so it is safe from a fault handler.
+//NOT for normal idle - ITRIP is a fault to the IPM and it will report it on VFO.
+void DriveTrip(void){
+	DriveOff();
+	ShutDown_GPIO_Port->BSRR = ShutDown_Pin;			//PC1 high -> ITRIP
+}
+//Release the bridge with the high sides off and the low sides on, which charges the
+//bootstrap capacitors on VB(U/V/W) before the first high-side pulse is ever demanded.
+void DrivePrecharge(void){
+	TIM1->CCR1 = TIM1->CCR2 = TIM1->CCR3 = 0;
+	ShutDown_GPIO_Port->BSRR = (uint32_t)ShutDown_Pin << 16;	//release
+	TIM1->BDTR |= TIM_BDTR_MOE;
+}
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
   //PC0 (button) is polled and debounced in the main loop, not handled here.
+#if FAULT_MONITOR
   if(GPIO_Pin== GPIO_PIN_2){
-	  Enable=0;
+	  FaultLatched=1;		//VFO asserted. Latched - the state machine must not be able to clear it.
+	  DriveTrip();
   }
+#else
+  (void)GPIO_Pin;
+#endif
 }
 /* USER CODE END PFP */
 
@@ -196,11 +249,17 @@ int main(void)
   //  HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2);
   //  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
   //  HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_3);
-    TIM1->BDTR|=1<<15;//Enables timer 1 outputs that are set in CCER and CCER register
+    DriveOff();//bridge stays disabled through init; the output state machine arms it later
+    //The pull-up on PC2 makes the pin rise during GPIO init, which a rising-edge EXTI reads
+    //as a fault. Discard anything latched before the application was actually running.
+    __HAL_GPIO_EXTI_CLEAR_IT(DriveFault_INT_Pin);
+    HAL_NVIC_ClearPendingIRQ(EXTI2_IRQn);
+    FaultLatched = 0;
     TIM1->CR1|=1<<0;//Enables the counting in timer 1
     TIM1->CCER|=(1<<0)|(1<<2)|(1<<4)|(1<<6)|(1<<8)|(1<<10);//Enable all 6 complementary outputs
     HAL_TIM_Base_Start_IT(&htim10);
-    HAL_TIM_Encoder_Start_IT(&htim3, TIM_CHANNEL_ALL);
+    HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
+    HAL_NVIC_DisableIRQ(TIM3_IRQn);//counter is read directly; a per-edge ISR at prio 0 can starve SysTick
     HAL_UART_Receive_DMA(&huart2, &receivedSBUS.ReceivedData[0], SBUS_LEN);
     HAL_ADC_Start_DMA(&hadc1, (uint32_t*) ADCRawValues, 7);
   /* USER CODE END 2 */
@@ -237,7 +296,7 @@ int main(void)
      PID.max_Integral= 55;
      PID.output=10;
 
-     HAL_GPIO_WritePin(ShutDown_GPIO_Port, ShutDown_Pin, 0);
+     //Bridge stays off until the operator enables it; DRV_OFF -> DRV_PRECHARGE -> DRV_RUN.
 
   while (1)
   {
@@ -252,7 +311,9 @@ int main(void)
 	  		  MCUTemp		= ADCRawValues[6];
 	  	  }
 	  	  if (Potentiameter<5.0 && !PotZeroed) PotZeroed=1;
+#if !DIAG_LEDS
 	  	  (PotZeroed==1)? (HAL_GPIO_WritePin(LD1_GPIO_Port,LD1_Pin,0)): (HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, 1));
+#endif
 
 	  	  if (PotZeroed==1 && Potentiameter >=4.0 ){
 	  		  //RequestedFrequency= Potentiometer * MAX_FREQUENCY/100.0;
@@ -261,9 +322,9 @@ int main(void)
 	  	  }
 
 	  	  //V/F for 208V 60Hz motor under test:
-	  	  double Voltage = ( SineWave.WaveFrequency * (208.0/60.0)*5.0f) ;
-	  	  if ( Voltage < 600) Voltage=600;
-	  	  else if (Voltage >= 1000) Voltage = 1000;
+	  	  double Voltage = ( SineWave.WaveFrequency * (208.0/60.0)*VF_SLOPE) ;
+	  	  if ( Voltage < VF_MIN_AMPLITUDE) Voltage=VF_MIN_AMPLITUDE;
+	  	  else if (Voltage >= VF_MAX_AMPLITUDE) Voltage = VF_MAX_AMPLITUDE;
 	  	  SineWave.VoltageAmplitude= trunc(Voltage);
 	  	  //Calculate RPM
 	  	  //read every 10ms so *100*60 to be per minute
@@ -271,8 +332,11 @@ int main(void)
 	  	  //Pulley ratio 20:50
 	  	  //GetEncoderValue(&Encoder); 	//Obsolete since not using GPIO and using timer to capture encoder value
 	  	  if ((HAL_GetTick()-EncoderMeasureTime)>=10){
-	  		  Encoder.SpeedRPM=(Encoder.EncoderValue-Encoder.PreviousEncoderValue)*((60*100)*20)/(1024*4*50);
-	  		  Encoder.PreviousEncoderValue=Encoder.EncoderValue;
+	  		  uint16_t EncNow = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+	  		  int16_t  EncDelta = (int16_t)(EncNow - (uint16_t)Encoder.PreviousEncoderValue);//wraps correctly at 65535
+	  		  Encoder.EncoderValue = EncNow;
+	  		  Encoder.PreviousEncoderValue = EncNow;
+	  		  Encoder.SpeedRPM = (int32_t)EncDelta*((60*100)*20)/(1024*4*50);
 
 	  		  //Speed setpoint
 	  		  PotFiltered += (Potentiameter - PotFiltered) * POT_FILTER_ALPHA;
@@ -296,11 +360,22 @@ int main(void)
 	  			  BtnStable = BtnLast;
 	  			  if (BtnStable){ ToggleState=1; Test=1; TestTime=HAL_GetTick(); }	//press
 	  		  }
+#if FAULT_MONITOR
+	  		  //VFO is open drain active low. Polling the level is immune to the EXTI edge
+	  		  //setting, and 10ms is plenty - the IPM protects itself in microseconds via ITRIP.
+	  		  if (HAL_GPIO_ReadPin(DriveFault_INT_GPIO_Port, DriveFault_INT_Pin)==GPIO_PIN_RESET) FaultLatched=1;
+#endif
 
 	  		  //Report on USB CDC
-	  		  static char msg[128];	//static: USB stack keeps the pointer after this scope exits
-	  		  int len= snprintf(msg,sizeof(msg),"Pot=%5.1f ReqF=%3lu WaveF=%3lu Amp=%4lu RPM=%6ld St=%d\n",
-	  				  PotFiltered, RequestedFrequency, SineWave.WaveFrequency, SineWave.VoltageAmplitude, Encoder.SpeedRPM, State);
+	  		  static char msg[160];	//static: USB stack keeps the pointer after this scope exits
+	  		  int len= snprintf(msg,sizeof(msg),"Pot=%5.1f ReqF=%3lu WaveF=%3lu Amp=%4lu Zer=%d Btn=%d St=%d Drv=%d Flt=%d MOE=%d VFO=%d CCR=%lu/%lu/%lu I=%d/%d/%d\n",
+	  				  PotFiltered, RequestedFrequency, SineWave.WaveFrequency, SineWave.VoltageAmplitude,
+	  				  PotZeroed,
+	  				  HAL_GPIO_ReadPin(PB1_INT_GPIO_Port, PB1_INT_Pin),					//raw button pin, 1 = pressed
+	  				  State, DrvState, FaultLatched, (TIM1->BDTR & TIM_BDTR_MOE)?1:0,
+	  				  HAL_GPIO_ReadPin(DriveFault_INT_GPIO_Port, DriveFault_INT_Pin),	//0 = IPM reporting a fault
+	  				  TIM1->CCR1, TIM1->CCR2, TIM1->CCR3,
+	  				  (int)Current_U, (int)Current_V, (int)Current_W);	//raw ADC, ~2048 = zero current
 	  		  if (len > (int)sizeof(msg)-1) len = sizeof(msg)-1;	//snprintf returns untruncated length
 			  CDC_Transmit_FS((uint8_t*)msg, len);
 
@@ -318,67 +393,80 @@ int main(void)
 	  	  PotZeroed = 1;
 	  	  State = Forward;
 #endif
+	  	  if (FaultLatched) State = Off;	//latched: only a reset clears it
 	  	  //State Machine
+	  	  uint8_t Ld2=0, Ld3=0;
 	  	  switch(State){
-	  	  	  case	Off:
-	  	  		  Enable=0;
-	  	  		  Direction=Off;
-	  	  		  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, 0);
-	  	  		  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, 0);
-	  	  		  break;
-	  	  	  case Forward:
-	  	  		  Enable=1;
-	  	  		  Direction=Forward;
-	  	  		  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, 1);
-	  	  		  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, 0);
-	  	  		  break;
-	  	  	  case Reverse:
-	  	  		  Enable=1;
-	  	  		  Direction=Reverse;
-	  	  		  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, 0);
-	  	  		  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, 1);
-	  	  		  break;
+	  	  	  case Off:		Enable=0; Direction=Off;						break;
+	  	  	  case Forward:	Enable=1; Direction=Forward;	Ld2=1;			break;
+	  	  	  case Reverse:	Enable=1; Direction=Reverse;			Ld3=1;	break;
 	  	  }
+#if DIAG_LEDS
+	  	  (void)Ld2; (void)Ld3;		//diag block below owns the LEDs
+#else
+	  	  if (FaultLatched) Ld2=Ld3=1;	//all three lit = latched fault, press reset to clear
+	  	  HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, FaultLatched? 1 : (PotZeroed?0:1));
+	  	  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, Ld2);
+	  	  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, Ld3);
+#endif
 	  	  //Run motor if enabled
-	  	  int RunDrive = (Enable && State!= Off && PotZeroed && PotFiltered > POT_DEADBAND && RequestedFrequency>=MIN_FREQUENCY);
+	  	  int RunDrive = (!FaultLatched && Enable && State!= Off && PotZeroed && PotFiltered > POT_DEADBAND && RequestedFrequency>=MIN_FREQUENCY);
 #if BENCH_FORCE_RUN
 	  	  RunDrive				= 1;
 	  	  Direction				= Forward;
-	  	  RequestedFrequency	= BENCH_FREQUENCY;	//equal to WaveFrequency so the ramp stays a no-op
-	  	  SineWave.WaveFrequency= BENCH_FREQUENCY;
+	  	  RequestedFrequency	= BENCH_FREQUENCY;
 #endif
-	  	  if(RunDrive){
-	  		  //Generating Sinusoidal PWM
-	  		  GenerateSine(&SineWave, &FiftyMicroSecond);
-	  		  //Ramp Frequency
+#if DIAG_LEDS
+	  	  static uint32_t HbTime=0;
+	  	  if ((HAL_GetTick()-HbTime)>=250){ HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin); HbTime=HAL_GetTick(); }
+	  	  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, (TIM1->BDTR & TIM_BDTR_MOE)? GPIO_PIN_SET : GPIO_PIN_RESET);
+	  	  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, (DrvState==DRV_RUN)? GPIO_PIN_SET : GPIO_PIN_RESET);
+#endif
+	  	  //Output stage: nothing switches until the bootstrap caps have been charged.
+	  	  switch(DrvState){
+	  	  	  case DRV_OFF:
+	  	  		  DriveOff();
+	  	  		  SineWave.WaveFrequency=MIN_FREQUENCY;	//so telemetry does not report a stale frequency
+	  	  		  if (RunDrive){
+	  	  			  SineWave.AngleA=SineWave.AngleB=SineWave.AngleC=0;
+	  	  			  SineWave.PhaseA=SineWave.PhaseB=SineWave.PhaseC=0;
+	  	  			  SineWave.WaveFrequency=MIN_FREQUENCY;
+	  	  			  DrivePrecharge();
+	  	  			  DrvStateTime=HAL_GetTick();
+	  	  			  DrvState=DRV_PRECHARGE;
+	  	  		  }
+	  	  		  break;
+	  	  	  case DRV_PRECHARGE:
+	  	  		  if (!RunDrive) DrvState=DRV_OFF;
+	  	  		  else if ((HAL_GetTick()-DrvStateTime)>=BOOTSTRAP_PRECHARGE_MS) DrvState=DRV_RUN;
+	  	  		  break;
+	  	  	  case DRV_RUN:
+	  	  		  if (!RunDrive){ DriveOff(); DrvState=DRV_OFF; break; }
+	  	  		  //Generating Sinusoidal PWM
+	  	  		  GenerateSine(&SineWave, &FiftyMicroSecond);
+	  	  		  //Ramp Frequency
 #if BENCH_SKIP_RAMP
-	  		  SineWave.WaveFrequency = RequestedFrequency;
+	  	  		  SineWave.WaveFrequency = RequestedFrequency;
 #else
-	  		  if ((HAL_GetTick()-FrequencyChangeTime)>=FREQ_RAMP_MS && RequestedFrequency != SineWave.WaveFrequency){
-	  			  if (RequestedFrequency > SineWave.WaveFrequency) SineWave.WaveFrequency++;
-	  			  else if (RequestedFrequency < SineWave.WaveFrequency) SineWave.WaveFrequency--;
-	  			  FrequencyChangeTime= HAL_GetTick();
-	  		  }
+	  	  		  if ((HAL_GetTick()-FrequencyChangeTime)>=FREQ_RAMP_MS && RequestedFrequency != SineWave.WaveFrequency){
+	  	  			  if (RequestedFrequency > SineWave.WaveFrequency) SineWave.WaveFrequency++;
+	  	  			  else if (RequestedFrequency < SineWave.WaveFrequency) SineWave.WaveFrequency--;
+	  	  			  FrequencyChangeTime= HAL_GetTick();
+	  	  		  }
 #endif
+	  	  		  //send PWM values out. Reverse swaps A<->B to flip the phase sequence.
+	  	  		  if(Direction==Reverse){
+	  	  			  TIM1->CCR1 = (PWM_MAX_VALUE + SineWave.PhaseB) / 2;
+	  	  			  TIM1->CCR2 = (PWM_MAX_VALUE + SineWave.PhaseA) / 2;
+	  	  			  TIM1->CCR3 = (PWM_MAX_VALUE + SineWave.PhaseC) / 2;
+	  	  		  }
+	  	  		  else{
+	  	  			  TIM1->CCR1 = (PWM_MAX_VALUE + SineWave.PhaseA) / 2;
+	  	  			  TIM1->CCR2 = (PWM_MAX_VALUE + SineWave.PhaseB) / 2;
+	  	  			  TIM1->CCR3 = (PWM_MAX_VALUE + SineWave.PhaseC) / 2;
+	  	  		  }
+	  	  		  break;
 	  	  }
-	  	  //if not enabled then stop everything
-	  	  else {
-	  		  SineWave.PhaseA	=SineWave.PhaseB	=SineWave.PhaseC	=0;
-	  		  TIM1->CCR1=TIM1->CCR2=TIM1->CCR3=PWM_MAX_VALUE/2;  // neutral, no net current
-	  		  SineWave.WaveFrequency=MIN_FREQUENCY;
-	  	  }
-	  	  //send PWM values out (centered complementary SPWM)
-	  	  if(Direction==Forward){
-	  		  TIM1->CCR1 = (PWM_MAX_VALUE + SineWave.PhaseA) / 2;
-	  		  TIM1->CCR2 = (PWM_MAX_VALUE + SineWave.PhaseB) / 2;
-	  		  TIM1->CCR3 = (PWM_MAX_VALUE + SineWave.PhaseC) / 2;
-	  	  }
-	  	  else if (Direction==Reverse){
-	  		  TIM1->CCR1 = (PWM_MAX_VALUE + SineWave.PhaseB) / 2;  // swap A<->B to reverse rotation
-	  		  TIM1->CCR2 = (PWM_MAX_VALUE + SineWave.PhaseA) / 2;
-	  		  TIM1->CCR3 = (PWM_MAX_VALUE + SineWave.PhaseC) / 2;
-	  	  }
-	  	  else{ TIM1->CCR1 = TIM1->CCR2 = TIM1->CCR3 = PWM_MAX_VALUE / 2; }  // neutral, no net current
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -850,6 +938,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  DriveTrip();
   __disable_irq();
   while (1)
   {
