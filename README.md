@@ -70,7 +70,7 @@ Check [This](https://github.com/GhajariAli/DCMotorControl) Repo for DC motor Con
 </details>
 
 <details>
-<summary> SPWM speed Control </summary>
+<summary> [OBSOLETE] SPWM speed Control - I was so wrong! </summary>
   Here is the low and high side signals with only Hi side SPWM:
 
   ![image](https://github.com/GhajariAli/InductionMotorControl/assets/124516346/4c915218-dd75-4448-a4c3-bddfdc7c2a15)
@@ -117,4 +117,19 @@ Check [This](https://github.com/GhajariAli/DCMotorControl) Repo for DC motor Con
 
 
 
+</details>
+
+<details>
+<summary> Make it right </summary>
+The SPWM was wrong for a long time! I learnt a lot about them, this is the current result of the waves:
+
+<img width="846" height="570" alt="image" src="https://github.com/user-attachments/assets/17112dc5-a93f-470c-8138-5f988c3d7e4e" />
+
+the picture above is a resistive 3 phase load with filtered signals
+
+Here is the comparison of the filtered signal vs no filter
+
+<img width="520" height="372" alt="image" src="https://github.com/user-attachments/assets/57c95710-8865-45bc-a372-1c922616a89e" />
+
+  
 </details>
