@@ -7,7 +7,7 @@
 
 #define PWM_MAX_VALUE 1000
 
-#define MAX_FREQUENCY 40	//above ~27Hz this drive is already field weakening on a 170V bus
+#define MAX_FREQUENCY 120	//above ~27Hz this drive is already field weakening on a 170V bus
 #define MIN_FREQUENCY 5
 
 typedef struct {
